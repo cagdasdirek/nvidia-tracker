@@ -165,7 +165,7 @@ def reinforced_stock_alert(info: dict) -> None:
             f"/issues/{number}/comments",
             {
                 "body": (
-                    f"@{owner} 🚨 **SECOND ALERT: verified RTX 5090 FE purchase link is live.**\n\n"
+                    f"@{owner} 🚨 **SECOND ALERT: NVIDIA inventory reports RTX 5090 FE availability with a purchase URL.**\n\n"
                     f"BUY NOW: {info.get('buy_url')}"
                 )
             },
@@ -180,3 +180,4 @@ tracker.stock_alert = reinforced_stock_alert
 
 if __name__ == "__main__":
     tracker.main()
+

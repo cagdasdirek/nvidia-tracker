@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import math
 import os
 import random
 import re
@@ -139,7 +140,7 @@ def retry_after_seconds(headers: Any, default: int) -> int:
         dt = parsedate_to_datetime(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return max(default, int((dt - now()).total_seconds()))
+        return max(default, math.ceil((dt - now()).total_seconds()))
     except Exception:
         return default
 
@@ -358,12 +359,17 @@ def github_request(method: str, path: str, payload: Any = None) -> Any:
 
 
 def all_issues() -> list[dict[str, Any]]:
-    try:
-        result = github_request("GET", "/issues?state=all&per_page=100")
-        return [x for x in result if isinstance(x, dict) and "pull_request" not in x] if isinstance(result, list) else []
-    except Exception as exc:
-        print(f"[{now_iso()}] GitHub issue lookup failed: {exc!r}", flush=True)
-        return []
+    issues = []
+    page = 1
+    while True:
+        # Propagate lookup failures: an unavailable state is not an empty state.
+        result = github_request("GET", f"/issues?state=all&per_page=100&page={page}")
+        if not isinstance(result, list):
+            raise RuntimeError("Unexpected GitHub issue list response")
+        issues.extend(x for x in result if isinstance(x, dict) and "pull_request" not in x)
+        if len(result) < 100:
+            return issues
+        page += 1
 
 
 def find_issue(title: str, *, open_only: bool = False) -> dict[str, Any] | None:
@@ -420,15 +426,14 @@ def save_state(state: dict[str, Any]) -> None:
         f"```json\n{json.dumps(state, ensure_ascii=False, indent=2)}\n```"
     )
     issue = find_issue(STATE_TITLE)
-    try:
-        if not issue:
-            number = create_issue(STATE_TITLE, body, notify_owner=False)
-            if number:
-                github_request("PATCH", f"/issues/{number}", {"state": "closed"})
-        else:
-            github_request("PATCH", f"/issues/{issue.get('number')}", {"body": body, "state": "closed"})
-    except Exception as exc:
-        print(f"[{now_iso()}] State persistence failed: {exc!r}", flush=True)
+    if not issue:
+        number = create_issue(STATE_TITLE, body, notify_owner=False)
+        if not number:
+            raise RuntimeError("Could not persist tracker state; stopping watcher")
+        github_request("PATCH", f"/issues/{number}", {"state": "closed"})
+    else:
+        # A failed write must stop this run, not silently lose its cooldown.
+        github_request("PATCH", f"/issues/{issue.get('number')}", {"body": body, "state": "closed"})
 
 
 def backend_change_alert(reason: str, details: dict[str, Any]) -> None:
@@ -483,7 +488,7 @@ def error_cooldown(error_streak: int, info: dict[str, Any]) -> int:
     else:
         base = 45
     exponential = base * (2 ** max(0, error_streak - 1))
-    return min(MAX_COOLDOWN, max(explicit, exponential))
+    return max(explicit, min(MAX_COOLDOWN, exponential))
 
 
 def mode_interval(*, burst_left: int, stable_oos: int) -> int:
@@ -506,7 +511,40 @@ def main() -> None:
     stable_oos = int(state.get("stable_oos") or 0)
     burst_left = int(state.get("burst_left") or 0)
     cooldown_until = parse_iso(state.get("cooldown_until"))
+    recovery_successes = int(state.get("recovery_successes") or 0)
     dirty = False
+
+    def checkpoint(*, persist: bool = True) -> None:
+        state.update({
+            "sku": current_sku,
+            "upcs": current_upcs,
+            "inventory_error_streak": error_streak,
+            "recovery_successes": recovery_successes,
+            "stable_oos": stable_oos,
+            "burst_left": burst_left,
+            "cooldown_until": cooldown_until.isoformat() if cooldown_until else None,
+            "last_cycle": now_iso(),
+        })
+        if persist:
+            save_state(state)
+
+    def recovery_delay() -> int:
+        return max(300, int(state.get("inventory_probe_seconds") or 0))
+
+    def check_source(source: str, check):
+        key = f"{source}_next_allowed_at"
+        next_allowed = parse_iso(state.get(key))
+        if next_allowed and now() < next_allowed:
+            return None, {"source": source, "skipped": "source cooldown"}
+        info, error = check()
+        if error:
+            delay = max(60, int(error.get("retry_after") or 300))
+            state[key] = (now() + timedelta(seconds=delay)).isoformat()
+            save_state(state)
+        elif key in state:
+            del state[key]
+            save_state(state)
+        return info, error
 
     print(f"Marketplace: {MARKETPLACE_URL}", flush=True)
     print(f"Starting SKU: {current_sku}", flush=True)
@@ -520,7 +558,7 @@ def main() -> None:
             remaining = int((cooldown_until - now()).total_seconds())
             print(f"[{now_iso()}] SAFE COOLDOWN: {remaining}s remaining", flush=True)
             if index == 0 or index % page_every == 0:
-                page_info, page_error = check_product_page()
+                page_info, page_error = check_source("product-page", check_product_page)
                 print(f"[{now_iso()}] fallback page: {page_info or page_error}", flush=True)
             sleep_for = min(max(20, remaining), 90)
             if index < checks - 1:
@@ -529,7 +567,7 @@ def main() -> None:
 
         # SKU discovery is deliberately slower than inventory polling.
         if index % discovery_every == 0:
-            product, discovery_error = discover_product()
+            product, discovery_error = check_source("product-search", discover_product)
             if product:
                 discovered_sku = product["sku"]
                 discovered_upcs = product.get("upcs", [])
@@ -552,44 +590,67 @@ def main() -> None:
             else:
                 print(f"[{now_iso()}] discovery degraded: {discovery_error}", flush=True)
 
+        previous_errors = error_streak
         inv_state, inv_info = check_inventory(current_sku)
         print(f"[{now_iso()}] inventory: {inv_state} | {json.dumps(inv_info, ensure_ascii=False)[:1800]}", flush=True)
 
         if inv_state == "in_stock":
+            recovery_successes = 0
             error_streak = 0
             stable_oos = 0
             cooldown_until = None
             burst_left = BURST_CYCLES
+            if previous_errors:
+                checkpoint()
             stock_alert(inv_info)
             close_alert_issue(HEALTH_TITLE)
         elif inv_state == "out_of_stock":
-            if error_streak:
-                print(f"[{now_iso()}] AUTO-HEAL: inventory recovered after {error_streak} errors", flush=True)
-            error_streak = 0
-            cooldown_until = None
             stable_oos += 1
+            if error_streak:
+                recovery_successes += 1
+                if recovery_successes >= 2:
+                    print(f"[{now_iso()}] AUTO-HEAL: two successful inventory probes", flush=True)
+                    error_streak = 0
+                    recovery_successes = 0
+                    cooldown_until = None
+                else:
+                    # Keep the incident and error history through a tentative recovery.
+                    cooldown_until = now() + timedelta(seconds=recovery_delay())
+            else:
+                cooldown_until = None
+            if previous_errors:
+                checkpoint()
             close_alert_issue(STOCK_TITLE)
-            close_alert_issue(HEALTH_TITLE)
+            if not error_streak:
+                close_alert_issue(HEALTH_TITLE)
         elif inv_state == "empty":
-            error_streak = 0
+            recovery_successes = 0
             stable_oos = 0
-            burst_left = max(burst_left, BURST_CYCLES)
+            if error_streak:
+                # Empty data cannot confirm recovery or trigger rapid probes.
+                cooldown_until = now() + timedelta(seconds=recovery_delay())
+                checkpoint()
+            else:
+                burst_left = max(burst_left, BURST_CYCLES)
             backend_change_alert("Inventory listMap is empty for current live SKU", inv_info)
         else:
             stable_oos = 0
+            recovery_successes = 0
             error_streak += 1
             cooldown = error_cooldown(error_streak, inv_info)
+            state["inventory_probe_seconds"] = cooldown
             cooldown_until = now() + timedelta(seconds=cooldown)
             print(
                 f"[{now_iso()}] CIRCUIT OPEN: status={inv_info.get('http_status')} "
                 f"streak={error_streak}; cooldown={cooldown}s",
                 flush=True,
             )
+            checkpoint()
             health_alert(
                 {
                     "inventory_error_streak": error_streak,
                     "cooldown_seconds": cooldown,
-                    "cooldown_until": cooldown_until.isoformat(timespec="seconds"),
+                    "cooldown_until": cooldown_until.isoformat(),
                     "current_sku": current_sku,
                     "last_inventory_error": inv_info,
                 }
@@ -597,7 +658,7 @@ def main() -> None:
 
         # Lightweight independent page health/MPN check, intentionally infrequent.
         if index % page_every == 0:
-            page_info, page_error = check_product_page()
+            page_info, page_error = check_source("product-page", check_product_page)
             print(f"[{now_iso()}] product page: {page_info or page_error}", flush=True)
             if page_info:
                 page_mpn = str(page_info.get("mpn") or "").strip()
@@ -612,17 +673,7 @@ def main() -> None:
         if burst_left > 0:
             burst_left -= 1
 
-        state.update(
-            {
-                "sku": current_sku,
-                "upcs": current_upcs,
-                "inventory_error_streak": error_streak,
-                "stable_oos": stable_oos,
-                "burst_left": burst_left,
-                "cooldown_until": cooldown_until.isoformat(timespec="seconds") if cooldown_until else None,
-                "last_cycle": now_iso(),
-            }
-        )
+        checkpoint(persist=False)
         dirty = True
 
         if index < checks - 1:
@@ -643,3 +694,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
