@@ -9,6 +9,7 @@ Goals:
 - Automatically probe/recover after a cooldown (circuit breaker / auto-heal).
 - Use NVIDIA product-search + product page as independent health/SKU fallbacks.
 - Persist the last known SKU and recovery state in a closed GitHub issue.
+- Notify only for purchasable stock; keep errors and backend changes in logs.
 - Never rotate proxies, bypass CAPTCHAs, or try to defeat access controls.
 """
 
@@ -285,6 +286,18 @@ def inventory_url(sku: str) -> str:
     return INVENTORY_BASE_URL + urllib.parse.quote(sku, safe="")
 
 
+def purchase_url(item: dict[str, Any]) -> str:
+    for key in ("product_url", "directPurchaseLink", "purchaseLink"):
+        url = str(item.get(key) or "").strip()
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.hostname:
+                return url
+        except ValueError:
+            pass
+    return ""
+
+
 def check_inventory(sku: str) -> tuple[str, dict[str, Any]]:
     try:
         data = request_json(inventory_url(sku))
@@ -392,21 +405,6 @@ def create_issue(title: str, body: str, *, notify_owner: bool = True) -> int | N
         return None
 
 
-def ensure_alert_issue(title: str, body: str) -> int | None:
-    existing = find_issue(title, open_only=True)
-    return existing.get("number") if existing else create_issue(title, body, notify_owner=True)
-
-
-def close_alert_issue(title: str) -> None:
-    issue = find_issue(title, open_only=True)
-    if not issue:
-        return
-    try:
-        github_request("PATCH", f"/issues/{issue.get('number')}", {"state": "closed"})
-    except Exception as exc:
-        print(f"[{now_iso()}] Could not close {title!r}: {exc!r}", flush=True)
-
-
 def load_state() -> dict[str, Any]:
     issue = find_issue(STATE_TITLE)
     if not issue:
@@ -437,39 +435,42 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def backend_change_alert(reason: str, details: dict[str, Any]) -> None:
-    owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "cagdasdirek")
-    ensure_alert_issue(
-        PREALERT_TITLE,
-        f"@{owner} **NVIDIA Spain RTX 5090 FE backend changed.**\n\n"
-        "This is not proof of stock, but it can be a drop precursor.\n\n"
-        f"# 👉 CHECK NVIDIA NOW: {MARKETPLACE_URL}\n\nReason: **{reason}**\n\n"
-        f"Detected: `{now_iso()}`\n\n```json\n{json.dumps(details, ensure_ascii=False, indent=2)[:5000]}\n```",
-    )
+    print(f"[{now_iso()}] BACKEND CHANGE: {reason} | {json.dumps(details, ensure_ascii=False)}", flush=True)
 
 
-def stock_alert(info: dict[str, Any]) -> None:
+def stock_alert(info: dict[str, Any], event_id: str) -> int | None:
+    item = info.get("item") if isinstance(info.get("item"), dict) else {}
+    buy_url = purchase_url(item)
+    try:
+        quantity = int(item.get("stock") or 0)
+    except (TypeError, ValueError):
+        quantity = 0
+    if not buy_url or not (
+        strict_true(item.get("is_active")) or strict_true(item.get("isAvailable")) or quantity > 0
+    ):
+        print(f"[{now_iso()}] Stock notification suppressed: no purchasable inventory", flush=True)
+        return None
+    # Persist the event ID before delivery. A restart after a successful POST
+    # can recover the same issue even if saving its number failed afterwards.
+    marker = f"<!-- stock-event:{event_id} -->"
+    for issue in all_issues():
+        if issue.get("title") == STOCK_TITLE and marker in (issue.get("body") or ""):
+            return issue.get("number")
     owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "cagdasdirek")
-    buy_url = info.get("buy_url") or MARKETPLACE_URL
-    ensure_alert_issue(
+    return create_issue(
         STOCK_TITLE,
         f"@{owner} **RTX 5090 Founders Edition is IN STOCK according to NVIDIA inventory.**\n\n"
         f"# 👉 BUY NOW: {buy_url}\n\nFallback: {MARKETPLACE_URL}\n\n"
         f"Detected: `{now_iso()}`\nSKU: `{info.get('sku', '')}`\n\n"
-        f"```json\n{json.dumps(info.get('item') or {}, ensure_ascii=False, indent=2)[:5000]}\n```",
+        f"```json\n{json.dumps(info.get('item') or {}, ensure_ascii=False, indent=2)[:5000]}\n```\n\n{marker}",
+        # The body mention is the single notification event. Assignment and
+        # a follow-up mention comment would each generate additional mail.
+        notify_owner=False,
     )
-    close_alert_issue(PREALERT_TITLE)
-    close_alert_issue(HEALTH_TITLE)
 
 
 def health_alert(details: dict[str, Any]) -> None:
-    owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "cagdasdirek")
-    ensure_alert_issue(
-        HEALTH_TITLE,
-        f"@{owner} The NVIDIA inventory source is temporarily failing or rate-limiting. "
-        "The watcher has entered **safe cooldown mode** and will auto-probe/recover.\n\n"
-        f"Manual check: {MARKETPLACE_URL}\n\nDetected: `{now_iso()}`\n\n"
-        f"```json\n{json.dumps(details, ensure_ascii=False, indent=2)[:5000]}\n```",
-    )
+    print(f"[{now_iso()}] INVENTORY DEGRADED: {json.dumps(details, ensure_ascii=False)}", flush=True)
 
 
 # ---------------- Smart interval / auto-heal ----------------
@@ -600,11 +601,29 @@ def main() -> None:
             stable_oos = 0
             cooldown_until = None
             burst_left = BURST_CYCLES
+            state["stock_oos_successes"] = 0
+            if not state.get("stock_event_id"):
+                state["stock_event_id"] = now().isoformat()
+                state.pop("stock_issue_number", None)
+                checkpoint()
             if previous_errors:
                 checkpoint()
-            stock_alert(inv_info)
-            close_alert_issue(HEALTH_TITLE)
+            if not state.get("stock_issue_number"):
+                number = stock_alert(inv_info, state["stock_event_id"])
+                if number:
+                    state["stock_issue_number"] = number
+                    checkpoint()
         elif inv_state == "out_of_stock":
+            # A missing purchase URL is inconclusive, not proof the stock
+            # period ended. Require two actual OOS observations to re-arm.
+            if inv_info.get("strict_reason"):
+                state["stock_oos_successes"] = 0
+            elif state.get("stock_event_id"):
+                state["stock_oos_successes"] = int(state.get("stock_oos_successes") or 0) + 1
+                if state["stock_oos_successes"] >= 2:
+                    state.pop("stock_event_id", None)
+                    state.pop("stock_issue_number", None)
+                    state["stock_oos_successes"] = 0
             stable_oos += 1
             if error_streak:
                 recovery_successes += 1
@@ -620,10 +639,8 @@ def main() -> None:
                 cooldown_until = None
             if previous_errors:
                 checkpoint()
-            close_alert_issue(STOCK_TITLE)
-            if not error_streak:
-                close_alert_issue(HEALTH_TITLE)
         elif inv_state == "empty":
+            state["stock_oos_successes"] = 0
             recovery_successes = 0
             stable_oos = 0
             if error_streak:
@@ -634,6 +651,7 @@ def main() -> None:
                 burst_left = max(burst_left, BURST_CYCLES)
             backend_change_alert("Inventory listMap is empty for current live SKU", inv_info)
         else:
+            state["stock_oos_successes"] = 0
             stable_oos = 0
             recovery_successes = 0
             error_streak += 1

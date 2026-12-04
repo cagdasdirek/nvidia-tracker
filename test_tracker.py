@@ -11,7 +11,7 @@ import tracker
 
 class TrackerTests(unittest.TestCase):
     def cycle(self, state, result):
-        saved, closed = [], []
+        saved = []
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {"CHECKS_PER_RUN": "1"}))
             stack.enter_context(patch.object(tracker, "load_state", return_value=deepcopy(state)))
@@ -19,13 +19,12 @@ class TrackerTests(unittest.TestCase):
             inventory = stack.enter_context(patch.object(tracker, "check_inventory", return_value=result))
             stack.enter_context(patch.object(tracker, "discover_product", return_value=(None, {})))
             page = stack.enter_context(patch.object(tracker, "check_product_page", return_value=(None, {"http_status": 403, "retry_after": 3600})))
-            stack.enter_context(patch.object(tracker, "close_alert_issue", side_effect=closed.append))
             stack.enter_context(patch.object(tracker, "health_alert"))
-            stock = stack.enter_context(patch.object(tracker, "stock_alert"))
+            stock = stack.enter_context(patch.object(tracker, "stock_alert", return_value=123))
             stack.enter_context(patch.object(tracker, "backend_change_alert"))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             tracker.main()
-        return saved, closed, inventory, page, stock
+        return saved, inventory, page, stock
 
     def test_retry_after_is_not_capped(self):
         self.assertEqual(tracker.error_cooldown(1, {"http_status": 403, "retry_after": 3600}), 3600)
@@ -39,23 +38,22 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(tracker.parse_iso(saved[-1]["product-page_next_allowed_at"]), current + timedelta(seconds=3600))
 
     def test_recovery_survives_restart_and_relapse(self):
-        saved, closed, *_ = self.cycle({"inventory_error_streak": 1}, ("out_of_stock", {}))
+        saved, *_ = self.cycle({"inventory_error_streak": 1}, ("out_of_stock", {}))
         first = saved[-1]
-        self.assertNotIn(tracker.HEALTH_TITLE, closed)
         self.assertGreater((tracker.parse_iso(first["cooldown_until"]) - tracker.now()).total_seconds(), 295)
         self.assertEqual(first["recovery_successes"], 1)
         self.assertEqual(first["inventory_error_streak"], 1)
         first["cooldown_until"] = None
-        saved, closed, *_ = self.cycle(first, ("error", {"http_status": 403}))
+        saved, *_ = self.cycle(first, ("error", {"http_status": 403}))
         self.assertEqual(saved[-1]["inventory_error_streak"], 2)
         self.assertEqual(saved[-1]["recovery_successes"], 0)
-        saved, closed, *_ = self.cycle(first, ("out_of_stock", {}))
+        saved, *_ = self.cycle(first, ("out_of_stock", {}))
         self.assertEqual(saved[-1]["inventory_error_streak"], 0)
-        self.assertIn(tracker.HEALTH_TITLE, closed)
+        self.assertIsNone(saved[-1]["cooldown_until"])
 
     def test_cooldowns_skip_requests_across_runs(self):
         future = (tracker.now() + timedelta(hours=1)).isoformat()
-        _, _, inventory, page, _ = self.cycle({"cooldown_until": future, "product-page_next_allowed_at": future}, ("out_of_stock", {}))
+        _, inventory, page, _ = self.cycle({"cooldown_until": future, "product-page_next_allowed_at": future}, ("out_of_stock", {}))
         inventory.assert_not_called()
         page.assert_not_called()
 
@@ -65,7 +63,7 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNotNone(saved[1]["cooldown_until"])
 
     def test_stock_alert_is_immediate_during_recovery(self):
-        saved, _, _, _, stock = self.cycle({"inventory_error_streak": 2}, ("in_stock", {"sku": "test"}))
+        saved, _, _, stock = self.cycle({"inventory_error_streak": 2}, ("in_stock", {"sku": "test"}))
         stock.assert_called_once()
         self.assertEqual(saved[-1]["inventory_error_streak"], 0)
 
@@ -78,7 +76,7 @@ class TrackerTests(unittest.TestCase):
                 tracker.load_state()
 
     def test_empty_inventory_does_not_enable_burst_during_recovery(self):
-        saved, closed, *_ = self.cycle(
+        saved, *_ = self.cycle(
             {"inventory_error_streak": 2, "recovery_successes": 1,
              "inventory_probe_seconds": 600}, ("empty", {}))
         state = saved[-1]
@@ -86,7 +84,6 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(state["recovery_successes"], 0)
         self.assertEqual(state["burst_left"], 0)
         self.assertGreater((tracker.parse_iso(state["cooldown_until"]) - tracker.now()).total_seconds(), 595)
-        self.assertNotIn(tracker.HEALTH_TITLE, closed)
 
     def test_fallback_saves_current_recovery_state(self):
         saved, *_ = self.cycle({"inventory_error_streak": 1}, ("out_of_stock", {}))
@@ -96,7 +93,7 @@ class TrackerTests(unittest.TestCase):
 
     def test_source_cooldown_is_saved_and_respected_next_run(self):
         saved, *_ = self.cycle({}, ("out_of_stock", {}))
-        saved_again, _, inventory, page, _ = self.cycle(saved[-1], ("out_of_stock", {}))
+        saved_again, inventory, page, _ = self.cycle(saved[-1], ("out_of_stock", {}))
         inventory.assert_called_once()
         page.assert_not_called()
         self.assertEqual(saved_again[-1]["product-page_next_allowed_at"], saved[-1]["product-page_next_allowed_at"])
@@ -129,19 +126,20 @@ class TrackerTests(unittest.TestCase):
         health.assert_not_called()
         page.assert_not_called()
 
-    def test_recovery_checkpoint_precedes_failing_alert_lookup(self):
+    def test_stock_checkpoint_precedes_failing_alert_delivery(self):
         saved = []
         with patch.dict(os.environ, {"CHECKS_PER_RUN": "1"}), \
              patch.object(tracker, "load_state", return_value={"inventory_error_streak": 1}), \
              patch.object(tracker, "discover_product", return_value=(None, None)), \
-             patch.object(tracker, "check_inventory", return_value=("out_of_stock", {})), \
+             patch.object(tracker, "check_inventory", return_value=("in_stock", {})), \
              patch.object(tracker, "save_state", side_effect=lambda s: saved.append(deepcopy(s))), \
-             patch.object(tracker, "close_alert_issue", side_effect=RuntimeError("lookup failed")), \
+             patch.object(tracker, "stock_alert", side_effect=RuntimeError("lookup failed")), \
              contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "lookup failed"):
                 tracker.main()
-        self.assertEqual(saved[-1]["recovery_successes"], 1)
-        self.assertIsNotNone(saved[-1]["cooldown_until"])
+        self.assertEqual(saved[-1]["inventory_error_streak"], 0)
+        self.assertIsNone(saved[-1]["cooldown_until"])
+        self.assertTrue(saved[-1]["stock_event_id"])
 
     def test_multi_cycle_cooldown_and_recovery_across_restarts(self):
         start = tracker.now().replace(microsecond=0)
@@ -168,17 +166,15 @@ class TrackerTests(unittest.TestCase):
              patch.object(tracker, "check_product_page", return_value=(None, None)), \
              patch.object(tracker, "check_inventory", side_effect=probe), \
              patch.object(tracker, "health_alert"), \
-             patch.object(tracker, "close_alert_issue") as close, \
              contextlib.redirect_stdout(io.StringIO()):
             tracker.main()
             self.assertEqual(probe_times, [0, 300])
             self.assertEqual(persisted[0]["recovery_successes"], 1)
-            self.assertNotIn(tracker.HEALTH_TITLE, [c.args[0] for c in close.call_args_list])
             with patch.dict(os.environ, {"CHECKS_PER_RUN": "3"}):
                 tracker.main()
             self.assertEqual(probe_times, [0, 300, 600])
             self.assertEqual(persisted[0]["inventory_error_streak"], 0)
-            self.assertIn(tracker.HEALTH_TITLE, [c.args[0] for c in close.call_args_list])
+            self.assertIsNone(persisted[0]["cooldown_until"])
 
 
 if __name__ == "__main__":

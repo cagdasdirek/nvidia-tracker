@@ -120,63 +120,22 @@ def strict_check_inventory(sku: str):
 
     item = info.get("item") if isinstance(info, dict) else None
     item = item if isinstance(item, dict) else {}
-    purchase_url = next(
-        (
-            str(item.get(key) or "").strip()
-            for key in ("product_url", "directPurchaseLink", "purchaseLink")
-            if str(item.get(key) or "").strip().lower().startswith(("http://", "https://"))
-        ),
-        "",
-    )
+    buy_url = tracker.purchase_url(item)
 
-    if not purchase_url:
+    if not buy_url:
         return "out_of_stock", {
             "sku": sku,
             "entries": [item],
             "strict_reason": "positive inventory signal without an explicit purchasable URL",
         }
 
-    info["buy_url"] = purchase_url
+    info["buy_url"] = buy_url
     info["strict_purchase_verified"] = True
     return "in_stock", info
 
 
-# GitHub mobile notifications can depend on client settings. The real stock
-# path therefore creates/assigns the issue as before and, only on first creation,
-# adds a second @mention comment to generate an additional notification event.
-_original_stock_alert = tracker.stock_alert
-
-
-def reinforced_stock_alert(info: dict) -> None:
-    existed = tracker.find_issue(tracker.STOCK_TITLE, open_only=True)
-    _original_stock_alert(info)
-    if existed:
-        return
-
-    created = tracker.find_issue(tracker.STOCK_TITLE, open_only=True)
-    if not created:
-        return
-
-    owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "cagdasdirek")
-    number = created.get("number")
-    try:
-        tracker.github_request(
-            "POST",
-            f"/issues/{number}/comments",
-            {
-                "body": (
-                    f"@{owner} 🚨 **SECOND ALERT: NVIDIA inventory reports RTX 5090 FE availability with a purchase URL.**\n\n"
-                    f"BUY NOW: {info.get('buy_url')}"
-                )
-            },
-        )
-    except Exception as exc:
-        print(f"[{tracker.now_iso()}] Secondary GitHub mention failed: {exc!r}", flush=True)
-
-
 tracker.mode_interval = nonperiodic_interval
 tracker.check_inventory = strict_check_inventory
-tracker.stock_alert = reinforced_stock_alert
 
 if __name__ == "__main__":
     tracker.main()

@@ -132,6 +132,7 @@ class StrictPurchaseGateTests(unittest.TestCase):
 
     def test_positive_signal_requires_http_purchase_url(self):
         for url, expected in (("", "out_of_stock"), ("javascript:alert(1)", "out_of_stock"),
+                              ("https://", "out_of_stock"), ("https://[", "out_of_stock"),
                               ("https://store.example.invalid/buy", "in_stock")):
             with self.subTest(url=url), patch.object(self.runner, "_original_check_inventory", return_value=(
                 "in_stock", {"sku": "test", "item": {"is_active": "true", "product_url": url}}

@@ -58,6 +58,9 @@ jobs:
       - name: Checkout tracker
         uses: actions/checkout@v4
 
+      - name: Test stock-only notifications
+        run: python3 -m unittest -q
+
       - name: Watch NVIDIA Spain RTX 5090 FE
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
